@@ -1,0 +1,33 @@
+@import url("https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap");
+@import "tailwindcss";
+
+@layer base {
+  html {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    font-family: "DM Sans", sans-serif;
+  }
+
+  button,
+  a {
+    -webkit-tap-highlight-color: transparent;
+  }
+}
+
+@media print {
+  header,
+  form > :not(:last-child),
+  section:first-child {
+    display: none !important;
+  }
+
+  main,
+  main > div {
+    min-height: auto !important;
+    background: white !important;
+    box-shadow: none !important;
+  }
+}

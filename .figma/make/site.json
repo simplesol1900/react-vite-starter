@@ -1,0 +1,15 @@
+{
+  "title": "Paperwork",
+  "description": "Paperwork makes it simple to upload, edit, share, and download your documents.",
+  "language": "en",
+  "icons": {
+    "icon": "/favicon.png?v=2"
+  },
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}
