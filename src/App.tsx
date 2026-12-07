@@ -3,16 +3,27 @@ import { createWorker } from "tesseract.js";
 import Admin from "./AdminSecure";
 import TermsOfUse from "./TermsOfUse";
 import { buildOcrImages } from "./imageVariants";
-import { buildDetectedItems, mergeOcrPasses, type OcrPassLine } from "./textDetection";
+import {
+  buildDetectedItems,
+  buildRemoteItems,
+  mergeDetectedIntoRows,
+  mergeOcrPasses,
+  type DetectedItem,
+  type OcrPassLine,
+} from "./textDetection";
 
 type Status = "idle" | "processing" | "complete";
 type OcrStatus = "idle" | "scanning" | "complete" | "error";
-type TextChange = { id: number; from: string; to: string };
+// `location` is a hint from the Retype detection service about where the text sits.
+type TextChange = { id: number; from: string; to: string; location?: string };
+type DetectionSource = "device" | "retype";
 
 const MAX_FILE_SIZE = 8 * 1024 * 1024;
 // The editing server accepts at most this many completed changes per submission.
 const MAX_SUBMITTED_CHANGES = 12;
 const MAX_TEXT_ROWS = 100;
+// Retype detection reads the image with AI and can take a while.
+const REMOTE_DETECTION_TIMEOUT = 120_000;
 const SUPPORTED_IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp"];
 
 function UploadIcon() {
@@ -64,6 +75,7 @@ function App() {
   const [detectedTexts, setDetectedTexts] = useState<string[]>([]);
   const [ocrStatus, setOcrStatus] = useState<OcrStatus>("idle");
   const [ocrProgress, setOcrProgress] = useState(0);
+  const [detectionSource, setDetectionSource] = useState<DetectionSource>("device");
   const [status, setStatus] = useState<Status>("idle");
   const [error, setError] = useState("");
   const [actionMessage, setActionMessage] = useState("");
@@ -73,6 +85,11 @@ function App() {
   const nextChangeIdRef = useRef(2);
   const ocrRunRef = useRef(0);
   const ocrWorkerRef = useRef<Awaited<ReturnType<typeof createWorker>> | null>(null);
+  const remoteDetectionRef = useRef<AbortController | null>(null);
+  const detectedItemsRef = useRef<DetectedItem[]>([]);
+  const detectionSourceRef = useRef<DetectionSource>("device");
+  // The last file and invite code sent to Retype detection, so a failure is not repeated.
+  const remoteAttemptRef = useRef<{ file: File; code: string } | null>(null);
 
   useEffect(() => {
     const handleHashChange = () => setAdminMode(window.location.hash === "#admin");
@@ -80,12 +97,70 @@ function App() {
     return () => {
       window.removeEventListener("hashchange", handleHashChange);
       ocrRunRef.current++;
+      remoteDetectionRef.current?.abort();
       void ocrWorkerRef.current?.terminate();
     };
   }, []);
 
-  async function detectText(selected: File) {
+  /** Shows a finished scan and selects everything it found. */
+  function applyDetectedItems(items: DetectedItem[], source: DetectionSource) {
+    const previous = detectedItemsRef.current.map((item) => item.text);
+    detectedItemsRef.current = items;
+    detectionSourceRef.current = source;
+    setDetectionSource(source);
+    setDetectedTexts(items.map((item) => item.text));
+    if (items.length) {
+      setTextChanges((current) =>
+        mergeDetectedIntoRows(current, previous, items, (item) => ({
+          id: nextChangeIdRef.current++,
+          from: item.text,
+          to: "",
+          location: item.location,
+        })),
+      );
+    }
+    setOcrStatus(items.length ? "complete" : "error");
+    setOcrProgress(100);
+  }
+
+  /** Asks the Retype service for every word and number; null when it is unavailable. */
+  async function detectWithRetype(selected: File, code: string, runId: number) {
+    remoteAttemptRef.current = { file: selected, code };
+    const controller = new AbortController();
+    remoteDetectionRef.current = controller;
+    const timeout = window.setTimeout(() => controller.abort(), REMOTE_DETECTION_TIMEOUT);
+    // The service reports no progress, so the bar creeps forward while it works.
+    const ticker = window.setInterval(() => {
+      if (runId === ocrRunRef.current) {
+        setOcrProgress((current) => Math.min(90, current + Math.max(1, Math.round((90 - current) / 12))));
+      }
+    }, 1000);
+
+    try {
+      const formData = new FormData();
+      formData.append("inviteCode", code);
+      formData.append("image", selected);
+      const response = await fetch("/api/detect-text.php", {
+        method: "POST",
+        body: formData,
+        credentials: "same-origin",
+        signal: controller.signal,
+      });
+      if (!response.ok) return null;
+      const items = buildRemoteItems(await response.json().catch(() => null));
+      return items.length ? items : null;
+    } catch {
+      return null;
+    } finally {
+      window.clearTimeout(timeout);
+      window.clearInterval(ticker);
+      if (remoteDetectionRef.current === controller) remoteDetectionRef.current = null;
+    }
+  }
+
+  async function detectText(selected: File, code = inviteCode.trim()) {
     const runId = ++ocrRunRef.current;
+    remoteDetectionRef.current?.abort();
     const previousWorker = ocrWorkerRef.current;
     ocrWorkerRef.current = null;
     if (previousWorker) {
@@ -96,6 +171,18 @@ function App() {
     setDetectedTexts([]);
     setOcrStatus("scanning");
     setOcrProgress(0);
+
+    // With an invite code the Retype service reads the image; scanning on this
+    // device is the fallback when there is no code or the service is unavailable.
+    if (code) {
+      const remoteItems = await detectWithRetype(selected, code, runId);
+      if (runId !== ocrRunRef.current) return;
+      if (remoteItems) {
+        applyDetectedItems(remoteItems, "retype");
+        return;
+      }
+      setOcrProgress(0);
+    }
 
     try {
       // Several versions of the picture are read so coloured, pale and small text is found too.
@@ -142,21 +229,10 @@ function App() {
       const uniqueLines = buildDetectedItems(lines);
 
       if (runId === ocrRunRef.current) {
-        setDetectedTexts(uniqueLines);
-        if (uniqueLines.length) {
-          setTextChanges((current) => {
-            const hasManualInput = current.some((change) => change.from.trim() || change.to.trim());
-            if (hasManualInput) return current;
-
-            return uniqueLines.map((text) => ({
-              id: nextChangeIdRef.current++,
-              from: text,
-              to: "",
-            }));
-          });
-        }
-        setOcrStatus(uniqueLines.length ? "complete" : "error");
-        setOcrProgress(100);
+        applyDetectedItems(
+          uniqueLines.map((text) => ({ text })),
+          "device",
+        );
       }
     } catch {
       if (runId === ocrRunRef.current) {
@@ -169,6 +245,16 @@ function App() {
         await worker.terminate().catch(() => undefined);
       }
     }
+  }
+
+  /** A code entered after the document was added upgrades the scan to Retype detection. */
+  function rescanWithInviteCode() {
+    const code = inviteCode.trim();
+    const attempt = remoteAttemptRef.current;
+    if (!file || !code || status !== "idle" || ocrStatus === "scanning") return;
+    if (detectionSourceRef.current === "retype" && attempt?.file === file) return;
+    if (attempt?.file === file && attempt.code === code) return;
+    void detectText(file, code);
   }
 
   function emptyTextChange(): TextChange {
@@ -192,7 +278,12 @@ function App() {
         return remaining.length ? remaining : [emptyTextChange()];
       }
 
-      const next = { id: nextChangeIdRef.current++, from: text, to: "" };
+      const next: TextChange = {
+        id: nextChangeIdRef.current++,
+        from: text,
+        to: "",
+        location: detectedItemsRef.current.find((item) => item.text === text)?.location,
+      };
       const onlyBlank = current.length === 1 && !current[0].from.trim() && !current[0].to.trim();
       return onlyBlank ? [next] : [...current, next];
     });
@@ -209,6 +300,7 @@ function App() {
             id: nextChangeIdRef.current++,
             from: text,
             to: "",
+            location: detectedItemsRef.current.find((item) => item.text === text)?.location,
           },
       );
     });
@@ -217,7 +309,12 @@ function App() {
 
   function updateTextChange(id: number, field: "from" | "to", value: string) {
     setTextChanges((current) =>
-      current.map((change) => (change.id === id ? { ...change, [field]: value } : change)),
+      current.map((change) =>
+        change.id === id
+          ? // A hand-edited original no longer matches where the detected text sits.
+            { ...change, [field]: value, location: field === "from" ? undefined : change.location }
+          : change,
+      ),
     );
     setError("");
   }
@@ -247,6 +344,7 @@ function App() {
     }
 
     if (previewUrl) URL.revokeObjectURL(previewUrl);
+    detectedItemsRef.current = [];
     setFile(selected);
     setPreviewUrl(URL.createObjectURL(selected));
     setTextChanges([emptyTextChange()]);
@@ -261,7 +359,11 @@ function App() {
 
     const changes = textChanges
       .filter((change) => change.from.trim() && change.to.trim())
-      .map((change) => ({ from: change.from.trim(), to: change.to.trim() }));
+      .map((change) => ({
+        from: change.from.trim(),
+        to: change.to.trim(),
+        ...(change.location ? { location: change.location } : {}),
+      }));
 
     if (!inviteCode.trim() || !file || changes.length === 0) {
       setError(
@@ -333,6 +435,8 @@ function App() {
     void ocrWorkerRef.current?.terminate();
     ocrWorkerRef.current = null;
     if (previewUrl) URL.revokeObjectURL(previewUrl);
+    remoteDetectionRef.current?.abort();
+    detectedItemsRef.current = [];
     setFile(null);
     setPreviewUrl("");
     setTextChanges([emptyTextChange()]);
@@ -361,6 +465,7 @@ function App() {
       });
 
       if (previewUrl) URL.revokeObjectURL(previewUrl);
+      detectedItemsRef.current = [];
       setFile(resultFile);
       setPreviewUrl(URL.createObjectURL(resultFile));
       setTextChanges([emptyTextChange()]);
@@ -475,6 +580,7 @@ function App() {
                     setInviteCode(event.target.value);
                     setError("");
                   }}
+                  onBlur={rescanWithInviteCode}
                   placeholder="e.g. PPR-K7NM-4XQH-W9TR"
                   autoComplete="off"
                 />
@@ -630,8 +736,12 @@ function App() {
                   )}
 
                   <p className="mt-3 text-[11px] text-[#18302b]/45">
-                    Text detection runs on this device. Review the selected wording before
-                    submitting.
+                    {detectionSource === "retype" && ocrStatus !== "scanning"
+                      ? "Text was detected by the Retype service."
+                      : inviteCode.trim()
+                        ? "Text is detected by the Retype service, or on this device if it is unavailable."
+                        : "Text detection runs on this device. Enter your invite code for the most accurate detection."}{" "}
+                    Review the selected wording before submitting.
                   </p>
                 </div>
               )}

@@ -117,7 +117,17 @@ foreach ($changes as $change) {
     }
 
     $seenOriginals[$originalKey] = true;
-    $validatedChanges[] = ['from' => $original, 'to' => $replacement];
+    $validatedChange = ['from' => $original, 'to' => $replacement];
+    // Optional hint from text detection that tells Retype where the text sits.
+    if (isset($change['location'])) {
+        if (!is_string($change['location']) || mb_strlen(trim($change['location'])) > 120) {
+            respond(400, ['error' => 'Provide valid original and replacement text.']);
+        }
+        if (trim($change['location']) !== '') {
+            $validatedChange['location'] = trim($change['location']);
+        }
+    }
+    $validatedChanges[] = $validatedChange;
 }
 $changes = $validatedChanges;
 

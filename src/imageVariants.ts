@@ -78,6 +78,130 @@ export function applyVariant(rgba: Uint8ClampedArray, kind: VariantKind): void {
   }
 }
 
+/** Smallest or largest value within `radius` cells, along rows then columns. */
+function spread(source: Float32Array, width: number, height: number, radius: number, pick: (a: number, b: number) => number) {
+  const rows = new Float32Array(source.length);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      let value = source[y * width + x];
+      for (let k = Math.max(0, x - radius); k <= Math.min(width - 1, x + radius); k++) {
+        value = pick(value, source[y * width + k]);
+      }
+      rows[y * width + x] = value;
+    }
+  }
+  const result = new Float32Array(source.length);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      let value = rows[y * width + x];
+      for (let k = Math.max(0, y - radius); k <= Math.min(height - 1, y + radius); k++) {
+        value = pick(value, rows[k * width + x]);
+      }
+      result[y * width + x] = value;
+    }
+  }
+  return result;
+}
+
+function average(source: Float32Array, width: number, height: number, radius: number) {
+  const mean = (a: number, b: number) => a + b;
+  const rows = new Float32Array(source.length);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      let sum = 0;
+      let count = 0;
+      for (let k = Math.max(0, x - radius); k <= Math.min(width - 1, x + radius); k++, count++) {
+        sum = mean(sum, source[y * width + k]);
+      }
+      rows[y * width + x] = sum / count;
+    }
+  }
+  const result = new Float32Array(source.length);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      let sum = 0;
+      let count = 0;
+      for (let k = Math.max(0, y - radius); k <= Math.min(height - 1, y + radius); k++, count++) {
+        sum = mean(sum, rows[k * width + x]);
+      }
+      result[y * width + x] = sum / count;
+    }
+  }
+  return result;
+}
+
+// Brightness differences smaller than this are treated as paper texture, not text.
+const MIN_LOCAL_RANGE = 12;
+
+/**
+ * Rewrites RGBA pixels in place so text stands out against its own surroundings:
+ * each pixel is measured against the local background, so faint or tiny print
+ * (pale grey on white, dark grey on black) becomes solid dark on light.
+ */
+export function applyLocalContrast(rgba: Uint8ClampedArray, width: number, height: number): void {
+  const total = width * height;
+  const grey = new Float32Array(total);
+  for (let i = 0, p = 0; p < total; i += 4, p++) {
+    grey[p] = 0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2];
+  }
+
+  // Local darkest, brightest and average values are measured on a coarse grid.
+  const cell = Math.max(2, Math.round(Math.max(width, height) / 275));
+  const gridWidth = Math.ceil(width / cell);
+  const gridHeight = Math.ceil(height / cell);
+  const cells = gridWidth * gridHeight;
+  let low = new Float32Array(cells).fill(255);
+  let high = new Float32Array(cells);
+  let mean = new Float32Array(cells);
+  const counts = new Uint32Array(cells);
+  for (let y = 0; y < height; y++) {
+    const row = Math.floor(y / cell) * gridWidth;
+    for (let x = 0; x < width; x++) {
+      const index = row + Math.floor(x / cell);
+      const value = grey[y * width + x];
+      if (value < low[index]) low[index] = value;
+      if (value > high[index]) high[index] = value;
+      mean[index] += value;
+      counts[index]++;
+    }
+  }
+  for (let index = 0; index < cells; index++) mean[index] /= Math.max(1, counts[index]);
+
+  low = average(spread(low, gridWidth, gridHeight, 2, Math.min), gridWidth, gridHeight, 4);
+  high = average(spread(high, gridWidth, gridHeight, 2, Math.max), gridWidth, gridHeight, 4);
+  mean = average(mean, gridWidth, gridHeight, 5);
+
+  for (let y = 0; y < height; y++) {
+    const gy = Math.min(gridHeight - 1, Math.max(0, (y + 0.5) / cell - 0.5));
+    const y0 = Math.floor(gy);
+    const y1 = Math.min(gridHeight - 1, y0 + 1);
+    const fy = gy - y0;
+    for (let x = 0; x < width; x++) {
+      const gx = Math.min(gridWidth - 1, Math.max(0, (x + 0.5) / cell - 0.5));
+      const x0 = Math.floor(gx);
+      const x1 = Math.min(gridWidth - 1, x0 + 1);
+      const fx = gx - x0;
+      const sample = (grid: Float32Array) =>
+        (grid[y0 * gridWidth + x0] * (1 - fx) + grid[y0 * gridWidth + x1] * fx) * (1 - fy) +
+        (grid[y1 * gridWidth + x0] * (1 - fx) + grid[y1 * gridWidth + x1] * fx) * fy;
+
+      const darkest = sample(low);
+      const brightest = sample(high);
+      const middle = sample(mean);
+      // The background is whichever extreme the surroundings sit closer to.
+      const background = brightest - middle < middle - darkest ? brightest : darkest;
+      const p = y * width + x;
+      const distance = Math.abs(grey[p] - background) / Math.max(brightest - darkest, MIN_LOCAL_RANGE);
+      const value = Math.round(255 * (1 - Math.min(1, distance)));
+      const i = p * 4;
+      rgba[i] = value;
+      rgba[i + 1] = value;
+      rgba[i + 2] = value;
+      rgba[i + 3] = 255;
+    }
+  }
+}
+
 /** The original picture (enlarged if small) followed by its colour-flattened versions. */
 export async function buildOcrImages(file: Blob): Promise<HTMLCanvasElement[]> {
   const bitmap = await createImageBitmap(file);
@@ -113,5 +237,12 @@ export async function buildOcrImages(file: Blob): Promise<HTMLCanvasElement[]> {
     canvas.getContext("2d")?.putImageData(pixels, 0, 0);
     canvases.push(canvas);
   }
+
+  const faint = new ImageData(new Uint8ClampedArray(source.data), width, height);
+  applyLocalContrast(faint.data, width, height);
+  const faintCanvas = makeCanvas();
+  faintCanvas.getContext("2d")?.putImageData(faint, 0, 0);
+  // Read straight after the original so faint print is not crowded out by later passes.
+  canvases.splice(1, 0, faintCanvas);
   return canvases;
 }

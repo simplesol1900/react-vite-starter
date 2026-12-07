@@ -109,10 +109,13 @@ export function buildDetectedItems(lines: OcrLine[]): string[] {
     numbers.forEach(add);
   }
 
-  const all = Array.from(items.values());
+  return capItems(Array.from(items.values()));
+}
+
+/** Trims a list to the selectable maximum; on a crowded document numbers win the places. */
+function capItems(all: string[]): string[] {
   if (all.length <= MAX_DETECTED_ITEMS) return all;
 
-  // On a crowded document numbers win the available places, wherever they were found.
   const isNumber = (value: string) => extractNumbers(value)[0] === value;
   const keep = new Set(all.filter(isNumber).slice(0, MAX_DETECTED_ITEMS));
   for (const value of all) {
@@ -120,4 +123,64 @@ export function buildDetectedItems(lines: OcrLine[]): string[] {
     keep.add(value);
   }
   return all.filter((value) => keep.has(value));
+}
+
+export type DetectedItem = { text: string; location?: string };
+
+const MAX_REMOTE_TEXT_LENGTH = 200;
+const MAX_LOCATION_LENGTH = 120;
+
+/**
+ * Selectable items from the Retype detection service: every item it found, each
+ * followed by the numbers inside it. An item keeps its location hint only when its
+ * text appears once, because one edit applies to every copy of repeated text.
+ */
+export function buildRemoteItems(payload: unknown): DetectedItem[] {
+  const raw = (payload as { items?: unknown } | null)?.items;
+  if (!Array.isArray(raw)) return [];
+
+  const items = new Map<string, DetectedItem>();
+  const repeated = new Set<string>();
+  const add = (text: string, location?: string) => {
+    const key = text.toLocaleLowerCase();
+    if (items.has(key)) repeated.add(key);
+    else items.set(key, location ? { text, location } : { text });
+  };
+
+  for (const entry of raw) {
+    const record = entry as { text?: unknown; location?: unknown } | null;
+    if (typeof record?.text !== "string") continue;
+    const text = clean(record.text);
+    if (!text || text.length > MAX_REMOTE_TEXT_LENGTH) continue;
+    const location = typeof record.location === "string" ? clean(record.location) : "";
+
+    add(text, location && location.length <= MAX_LOCATION_LENGTH ? location : undefined);
+    for (const number of extractNumbers(text)) {
+      if (!items.has(number.toLocaleLowerCase())) add(number);
+    }
+  }
+
+  const kept = new Set(capItems(Array.from(items.values(), (item) => item.text)));
+  return Array.from(items.entries())
+    .filter(([, item]) => kept.has(item.text))
+    .map(([key, item]) => (repeated.has(key) ? { text: item.text } : item));
+}
+
+/**
+ * Rows after a new scan: rows the user already worked on (a replacement typed, or
+ * an original typed by hand) stay, and every newly detected item is selected.
+ */
+export function mergeDetectedIntoRows<Row extends { from: string; to: string; location?: string }>(
+  rows: Row[],
+  previouslyDetected: string[],
+  detected: DetectedItem[],
+  makeRow: (item: DetectedItem) => Row,
+): Row[] {
+  const before = new Set(previouslyDetected);
+  const locations = new Map(detected.map((item) => [item.text, item.location]));
+  const kept = rows
+    .filter((row) => row.to.trim() || (row.from.trim() && !before.has(row.from)))
+    .map((row) => ({ ...row, location: locations.get(row.from) }));
+  const taken = new Set(kept.map((row) => row.from));
+  return [...kept, ...detected.filter((item) => !taken.has(item.text)).map(makeRow)];
 }
