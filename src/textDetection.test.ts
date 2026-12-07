@@ -54,6 +54,18 @@ describe("buildDetectedItems", () => {
   });
 });
 
+describe("crowded documents", () => {
+  it("keeps numbers found last ahead of extra wording", () => {
+    const words = Array.from({ length: 120 }, (_, index) => ({
+      text: `line ${"abcdefghij"[index % 10]}${"klmnopqrstuv"[Math.floor(index / 10)]}`,
+      confidence: 90,
+    }));
+    const items = buildDetectedItems([...words, { text: "$77.10", confidence: 90 }]);
+    expect(items).toHaveLength(100);
+    expect(items).toContain("$77.10");
+  });
+});
+
 describe("mergeOcrPasses", () => {
   const box = (y: number, x0 = 0, x1 = 400) => ({ x0, y0: y, x1, y1: y + 20 });
 

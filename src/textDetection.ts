@@ -109,5 +109,15 @@ export function buildDetectedItems(lines: OcrLine[]): string[] {
     numbers.forEach(add);
   }
 
-  return Array.from(items.values()).slice(0, MAX_DETECTED_ITEMS);
+  const all = Array.from(items.values());
+  if (all.length <= MAX_DETECTED_ITEMS) return all;
+
+  // On a crowded document numbers win the available places, wherever they were found.
+  const isNumber = (value: string) => extractNumbers(value)[0] === value;
+  const keep = new Set(all.filter(isNumber).slice(0, MAX_DETECTED_ITEMS));
+  for (const value of all) {
+    if (keep.size >= MAX_DETECTED_ITEMS) break;
+    keep.add(value);
+  }
+  return all.filter((value) => keep.has(value));
 }
