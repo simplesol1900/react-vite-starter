@@ -41,3 +41,9 @@ Tailwind emits utility classes in `@layer utilities`, and CSS outside any cascad
 - Use double quotes for strings containing apostrophes (`"We're here to help"`), or escape them in single-quoted strings. An unescaped apostrophe in a single-quoted string breaks the build.
 - Ensure JSX tags are closed and braces are balanced.
 - Export components as default exports.
+
+## Text detection
+
+- OCR post-processing (which lines, numbers and currency amounts become selectable) lives in `src/textDetection.ts` as pure functions with tests beside it; `src/App.tsx` only runs Tesseract and renders. Why: the rules are testable without a browser.
+- The number of selectable rows is separate from the per-submission limit, which must match the `count($changes)` limit in `public/api/edit-text.php`. Why: the server rejects larger submissions.
+- Tests run with `vitest run` (config in `vitest.config.ts`).

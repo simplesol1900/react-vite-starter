@@ -2,13 +2,16 @@ import { ChangeEvent, FormEvent, useEffect, useRef, useState } from "react";
 import { createWorker } from "tesseract.js";
 import Admin from "./AdminSecure";
 import TermsOfUse from "./TermsOfUse";
+import { buildDetectedItems } from "./textDetection";
 
 type Status = "idle" | "processing" | "complete";
 type OcrStatus = "idle" | "scanning" | "complete" | "error";
 type TextChange = { id: number; from: string; to: string };
 
 const MAX_FILE_SIZE = 8 * 1024 * 1024;
-const MAX_TEXT_CHANGES = 12;
+// The editing server accepts at most this many completed changes per submission.
+const MAX_SUBMITTED_CHANGES = 12;
+const MAX_TEXT_ROWS = 100;
 const SUPPORTED_IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp"];
 
 function UploadIcon() {
@@ -111,15 +114,10 @@ function App() {
       const lines =
         result.data.blocks?.flatMap((block) =>
           block.paragraphs.flatMap((paragraph) =>
-            paragraph.lines
-              .filter((line) => line.confidence >= 35)
-              .map((line) => line.text.replace(/\s+/g, " ").trim())
-              .filter((line) => line.length > 1 && line.length <= 160),
+            paragraph.lines.map((line) => ({ text: line.text, confidence: line.confidence })),
           ),
         ) ?? [];
-      const uniqueLines = Array.from(
-        new Map(lines.map((line) => [line.toLocaleLowerCase(), line])).values(),
-      ).slice(0, 40);
+      const uniqueLines = buildDetectedItems(lines);
 
       if (runId === ocrRunRef.current) {
         setDetectedTexts(uniqueLines);
@@ -128,7 +126,7 @@ function App() {
             const hasManualInput = current.some((change) => change.from.trim() || change.to.trim());
             if (hasManualInput) return current;
 
-            return uniqueLines.slice(0, MAX_TEXT_CHANGES).map((text) => ({
+            return uniqueLines.map((text) => ({
               id: nextChangeIdRef.current++,
               from: text,
               to: "",
@@ -159,11 +157,8 @@ function App() {
 
   function toggleDetectedText(text: string) {
     const isSelected = textChanges.some((change) => change.from === text);
-    const activeCount = textChanges.filter(
-      (change) => change.from.trim() || change.to.trim(),
-    ).length;
-    if (!isSelected && activeCount >= MAX_TEXT_CHANGES) {
-      setError(`You can edit up to ${MAX_TEXT_CHANGES} text selections in one document.`);
+    if (!isSelected && textChanges.length >= MAX_TEXT_ROWS) {
+      setError(`You can select up to ${MAX_TEXT_ROWS} items in one document.`);
       return;
     }
     setError("");
@@ -186,7 +181,7 @@ function App() {
       const existingByText = new Map(
         current.filter((change) => change.from.trim()).map((change) => [change.from, change]),
       );
-      return detectedTexts.slice(0, MAX_TEXT_CHANGES).map(
+      return detectedTexts.map(
         (text) =>
           existingByText.get(text) ?? {
             id: nextChangeIdRef.current++,
@@ -253,6 +248,12 @@ function App() {
           : !file
             ? "Add a photo or scan of your document."
             : "Complete at least one original and replacement text pair.",
+      );
+      return;
+    }
+    if (changes.length > MAX_SUBMITTED_CHANGES) {
+      setError(
+        `You can submit up to ${MAX_SUBMITTED_CHANGES} completed text changes at a time. Clear some replacements and submit the rest afterwards.`,
       );
       return;
     }
@@ -538,7 +539,7 @@ function App() {
                         {ocrStatus === "scanning"
                           ? "Reading text from your image…"
                           : detectedTexts.length
-                            ? "Detected lines are selected automatically. Tap to add or remove."
+                            ? "Detected text and numbers are selected automatically. Tap to add or remove."
                             : "No text selected. You can type it manually below."}
                       </p>
                     </div>
@@ -580,7 +581,7 @@ function App() {
                           type="button"
                           onClick={selectAllDetectedText}
                         >
-                          Select first {Math.min(detectedTexts.length, MAX_TEXT_CHANGES)}
+                          Select all
                         </button>
                       </div>
                       <div className="mt-2 flex max-h-36 flex-wrap gap-2 overflow-y-auto">
@@ -669,7 +670,7 @@ function App() {
                     </div>
                   </div>
                 ))}
-                {textChanges.length < MAX_TEXT_CHANGES && (
+                {textChanges.length < MAX_TEXT_ROWS && (
                   <button
                     className="w-full rounded-2xl border border-dashed border-[#18302b]/20 px-4 py-3 text-sm font-bold transition hover:border-[#18302b]/45 hover:bg-white"
                     type="button"
