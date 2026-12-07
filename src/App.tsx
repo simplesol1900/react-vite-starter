@@ -2,7 +2,8 @@ import { ChangeEvent, FormEvent, useEffect, useRef, useState } from "react";
 import { createWorker } from "tesseract.js";
 import Admin from "./AdminSecure";
 import TermsOfUse from "./TermsOfUse";
-import { buildDetectedItems } from "./textDetection";
+import { buildOcrImages } from "./imageVariants";
+import { buildDetectedItems, mergeOcrPasses, type OcrPassLine } from "./textDetection";
 
 type Status = "idle" | "processing" | "complete";
 type OcrStatus = "idle" | "scanning" | "complete" | "error";
@@ -97,10 +98,17 @@ function App() {
     setOcrProgress(0);
 
     try {
+      // Several versions of the picture are read so coloured, pale and small text is found too.
+      const images: Array<File | HTMLCanvasElement> = await buildOcrImages(selected).catch(() => [
+        selected,
+      ]);
+      if (runId !== ocrRunRef.current) return;
+
+      let passIndex = 0;
       const worker = await createWorker("eng", undefined, {
         logger(message) {
           if (runId === ocrRunRef.current && message.status === "recognizing text") {
-            setOcrProgress(Math.round(message.progress * 100));
+            setOcrProgress(Math.round(((passIndex + message.progress) / images.length) * 100));
           }
         },
       });
@@ -110,13 +118,27 @@ function App() {
       }
 
       ocrWorkerRef.current = worker;
-      const result = await worker.recognize(selected, { rotateAuto: true }, { blocks: true });
-      const lines =
-        result.data.blocks?.flatMap((block) =>
-          block.paragraphs.flatMap((paragraph) =>
-            paragraph.lines.map((line) => ({ text: line.text, confidence: line.confidence })),
-          ),
-        ) ?? [];
+      const passes: OcrPassLine[][] = [];
+      for (passIndex = 0; passIndex < images.length; passIndex++) {
+        const result = await worker.recognize(
+          images[passIndex],
+          { rotateAuto: true },
+          { blocks: true },
+        );
+        if (runId !== ocrRunRef.current) return;
+        passes.push(
+          result.data.blocks?.flatMap((block) =>
+            block.paragraphs.flatMap((paragraph) =>
+              paragraph.lines.map((line) => ({
+                text: line.text,
+                confidence: line.confidence,
+                bbox: line.bbox,
+              })),
+            ),
+          ) ?? [],
+        );
+      }
+      const lines = mergeOcrPasses(passes);
       const uniqueLines = buildDetectedItems(lines);
 
       if (runId === ocrRunRef.current) {

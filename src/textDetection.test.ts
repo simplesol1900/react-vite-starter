@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { buildDetectedItems, extractNumbers } from "./textDetection";
+import { applyVariant, colouredShare, ocrScale } from "./imageVariants";
+import { buildDetectedItems, extractNumbers, mergeOcrPasses } from "./textDetection";
 
 describe("extractNumbers", () => {
   it("finds currency amounts with symbols and codes", () => {
@@ -50,5 +51,82 @@ describe("buildDetectedItems", () => {
         { text: "Fee $5.00", confidence: 90 },
       ]),
     ).toEqual(["$5.00", "Fee $5.00"]);
+  });
+});
+
+describe("mergeOcrPasses", () => {
+  const box = (y: number, x0 = 0, x1 = 400) => ({ x0, y0: y, x1, y1: y + 20 });
+
+  it("adds text that only a colour pass could read", () => {
+    expect(
+      mergeOcrPasses([
+        [{ text: "Invoice", confidence: 90, bbox: box(0) }],
+        [
+          { text: "Invoice", confidence: 88, bbox: box(0) },
+          { text: "$480.00", confidence: 85, bbox: box(100) },
+        ],
+      ]),
+    ).toEqual([
+      { text: "Invoice", confidence: 90 },
+      { text: "$480.00", confidence: 85 },
+    ]);
+  });
+
+  it("adds a coloured number missing from a line that was already read", () => {
+    expect(
+      mergeOcrPasses([
+        [{ text: "Total due:", confidence: 90, bbox: box(0, 0, 200) }],
+        [{ text: "Total due: $1,250.00", confidence: 80, bbox: box(0) }],
+      ]),
+    ).toEqual([
+      { text: "Total due:", confidence: 90 },
+      { text: "$1,250.00", confidence: 80 },
+    ]);
+  });
+
+  it("does not repeat lines or numbers every pass agrees on", () => {
+    const line = { text: "Qty 3 at 19%", confidence: 90, bbox: box(0) };
+    expect(mergeOcrPasses([[line], [line], [line]])).toEqual([{ text: "Qty 3 at 19%", confidence: 90 }]);
+  });
+
+  it("ignores unsure re-reads of a known line", () => {
+    expect(
+      mergeOcrPasses([
+        [{ text: "Total 55", confidence: 90, bbox: box(0) }],
+        [{ text: "Total 56", confidence: 30, bbox: box(0) }],
+      ]),
+    ).toEqual([{ text: "Total 55", confidence: 90 }]);
+  });
+});
+
+describe("image variants", () => {
+  const pixels = (...colours: number[][]) => new Uint8ClampedArray(colours.flatMap((c) => [...c, 255]));
+
+  it("turns coloured text on a light background dark", () => {
+    const data = pixels([255, 255, 255], [255, 255, 255], [255, 255, 255], [255, 0, 0], [255, 230, 0]);
+    applyVariant(data, "minChannel");
+    expect([data[0], data[12], data[16]]).toEqual([255, 0, 0]);
+  });
+
+  it("turns light and coloured text on a dark background dark", () => {
+    const data = pixels([0, 0, 0], [0, 0, 0], [0, 0, 0], [255, 255, 255], [0, 255, 255]);
+    applyVariant(data, "invertedMaxChannel");
+    expect([data[0], data[12], data[16]]).toEqual([255, 0, 0]);
+  });
+
+  it("turns coloured text on a grey background dark", () => {
+    const data = pixels([128, 128, 128], [128, 128, 128], [128, 128, 128], [0, 0, 255]);
+    applyVariant(data, "saturation");
+    expect([data[0], data[12]]).toEqual([255, 0]);
+  });
+
+  it("measures how much of a picture is coloured", () => {
+    expect(colouredShare(pixels([0, 0, 0], [255, 255, 255], [200, 30, 30], [90, 90, 90]))).toBe(0.25);
+  });
+
+  it("enlarges small pictures and never shrinks normal ones", () => {
+    expect(ocrScale(600, 400)).toBe(3);
+    expect(ocrScale(1100, 800)).toBe(2);
+    expect(ocrScale(3000, 2000)).toBe(1);
   });
 });

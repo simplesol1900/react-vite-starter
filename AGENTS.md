@@ -47,3 +47,4 @@ Tailwind emits utility classes in `@layer utilities`, and CSS outside any cascad
 - OCR post-processing (which lines, numbers and currency amounts become selectable) lives in `src/textDetection.ts` as pure functions with tests beside it; `src/App.tsx` only runs Tesseract and renders. Why: the rules are testable without a browser.
 - The number of selectable rows is separate from the per-submission limit, which must match the `count($changes)` limit in `public/api/edit-text.php`. Why: the server rejects larger submissions.
 - Tests run with `vitest run` (config in `vitest.config.ts`).
+- OCR runs once per image version from `src/imageVariants.ts` (original plus colour-flattened greyscale versions, all the same size) and the passes are combined by `mergeOcrPasses` in `src/textDetection.ts`. Why: Tesseract misses coloured, pale and small text in the original picture, and equal sizes let passes be matched by position.
