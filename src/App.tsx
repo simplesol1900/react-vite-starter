@@ -405,10 +405,16 @@ function App() {
         error?: string;
       } | null;
 
-      if (!response.ok) {
-        throw new Error(data?.error || "The edit could not be completed. Please try again.");
+      // A reply that is not from the editing server means this address does not run it.
+      if (!data) {
+        throw new Error(
+          "The editing server is not available at this web address. Open the app on the website where it is installed and try again.",
+        );
       }
-      if (!data?.image?.startsWith("data:image/")) {
+      if (!response.ok) {
+        throw new Error(data.error || "The edit could not be completed. Please try again.");
+      }
+      if (!data.image?.startsWith("data:image/")) {
         throw new Error("Retype returned an invalid image.");
       }
 
