@@ -18,19 +18,32 @@ const MAX_LINE_LENGTH = 160;
 const MIN_EXTRA_NUMBER_CONFIDENCE = 50;
 const MIN_BOX_OVERLAP = 0.4;
 
-const SYMBOL = "[$€£¥₹₽₩₺₦₱₫₪฿]";
+// Any Unicode currency sign ($ € £ ¥ ₹ ₦ ₱ ₩ ₺ ₽ ₫ ₪ ฿ ₿ ...) or a lettered dollar (US$, R$, HK$).
+const SYMBOL = "(?:[A-Z]{1,3}\\$|\\p{Sc})";
 const CODE =
-  "(?:USD|EUR|GBP|JPY|CHF|CAD|AUD|NZD|SEK|NOK|DKK|PLN|CZK|HUF|INR|CNY|RMB|BRL|MXN|ZAR|AED|SAR|TRY|RUB|KRW|SGD|HKD|Rs\\.?|kr|zł|Kč)";
+  "(?:USD|EUR|GBP|JPY|CHF|CAD|AUD|NZD|SEK|NOK|DKK|PLN|CZK|HUF|INR|CNY|RMB|BRL|MXN|ZAR|AED|SAR|TRY|RUB|KRW|SGD|HKD" +
+  "|NGN|GHS|KES|UGX|TZS|EGP|MAD|XOF|XAF|ILS|THB|IDR|MYR|PHP|VND|PKR|BDT|LKR|TWD|ARS|CLP|COP|PEN|UAH|RON|BGN|ISK" +
+  "|QAR|KWD|BHD|OMR|JOD|BTC|ETH|Rs\\.?|Rp\\.?|RM|kr|zł|Kč|лв|руб\\.?|грн)";
 const SIGN = "[-+−]?";
 const CORE = "\\d+(?:[ \\u00a0]\\d{3}(?!\\d))*(?:[.,:/\\-'’]\\d+)*";
+// A short capitalised prefix glued to a money-shaped figure (N5,000.00, R150.00, Ksh1,200)
+// is a currency mark, often a currency sign the scan read as a letter.
+const LETTER_PREFIX = "[A-Z][A-Za-z]{0,2}\\.?";
+const MONEY_CORE = "(?:\\d{1,3}(?:[., \\u00a0]\\d{3})+(?:[.,]\\d{1,2})?|\\d+[.,]\\d{2})(?![.,]?\\d)";
+
+// European "1.250,-" style endings stay attached to the amount.
+const DASH_END = "(?:[.,][-–—](?![\\p{L}\\d]))?";
+const UNIT = "\\s?%|\\p{L}{1,3}(?![\\p{L}\\d])";
 
 const NUMBER_PATTERN = new RegExp(
   "(?<![\\p{L}\\d])" +
     SIGN +
-    `(?:(?:${SYMBOL}|${CODE})\\s?)?` +
-    SIGN +
-    CORE +
-    `(?:\\s?%|\\s?${SYMBOL}|\\s?${CODE}(?![\\p{L}\\d])|\\p{L}{1,3}(?![\\p{L}\\d]))?` +
+    "(?:" +
+    // A currency mark in front already claims the amount, so none is taken from behind it.
+    `(?:${SYMBOL}|${CODE})\\s?${SIGN}${CORE}${DASH_END}(?:${UNIT})?` +
+    `|${LETTER_PREFIX}${MONEY_CORE}` +
+    `|${CORE}${DASH_END}(?:${UNIT}|\\s?${SYMBOL}|\\s?${CODE}(?![\\p{L}\\d]))?` +
+    ")" +
     "(?![\\p{L}\\d])",
   "gu",
 );

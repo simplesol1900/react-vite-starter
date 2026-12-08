@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyVariant, colouredShare, ocrScale } from "./imageVariants";
+import { applyColourDistance, applyVariant, colouredShare, ocrScale } from "./imageVariants";
 import { buildDetectedItems, extractNumbers, mergeOcrPasses } from "./textDetection";
 
 describe("extractNumbers", () => {
@@ -7,6 +7,24 @@ describe("extractNumbers", () => {
     expect(extractNumbers("Total due: $1,250.00")).toEqual(["$1,250.00"]);
     expect(extractNumbers("Summe 1 250,00 € inkl. 19% MwSt")).toEqual(["1 250,00 €", "19%"]);
     expect(extractNumbers("Paid USD 300 and 45.50 GBP")).toEqual(["USD 300", "45.50 GBP"]);
+  });
+
+  it("keeps any currency sign or mark together with its digits and punctuation", () => {
+    expect(extractNumbers("₦1,250,000.00 ₹ 4,500 ₱99.50 ₩12,000 ₺75,90 ₿0.015")).toEqual([
+      "₦1,250,000.00",
+      "₹ 4,500",
+      "₱99.50",
+      "₩12,000",
+      "₺75,90",
+      "₿0.015",
+    ]);
+    expect(extractNumbers("US$1,200.00, R$ 35,90 and HK$88")).toEqual(["US$1,200.00", "R$ 35,90", "HK$88"]);
+    expect(extractNumbers("NGN 5,000 or Rp 150.000 or 1.250,- EUR")).toEqual(["NGN 5,000", "Rp 150.000", "1.250,- EUR"]);
+    expect(extractNumbers("Fee: -$12.50, refund +€3")).toEqual(["-$12.50", "+€3"]);
+  });
+
+  it("treats a letter glued to a money figure as its currency mark", () => {
+    expect(extractNumbers("Total N5,000.00 plus R150.00 and Ksh1,200")).toEqual(["N5,000.00", "R150.00", "Ksh1,200"]);
   });
 
   it("finds plain numbers, dates, times and figures with units", () => {
@@ -126,10 +144,18 @@ describe("image variants", () => {
     expect([data[0], data[12], data[16]]).toEqual([255, 0, 0]);
   });
 
-  it("turns coloured text on a grey background dark", () => {
-    const data = pixels([128, 128, 128], [128, 128, 128], [128, 128, 128], [0, 0, 255]);
-    applyVariant(data, "saturation");
-    expect([data[0], data[12]]).toEqual([255, 0]);
+  it("reads bright coloured text as strongly as black text, on any background colour", () => {
+    const paint = (background: number[], marks: number[][]) => {
+      const data = new Uint8ClampedArray(16 * 16 * 4);
+      for (let p = 0; p < 256; p++) data.set([...(marks[p] ?? background), 255], p * 4);
+      applyColourDistance(data, 16, 16);
+      return [data[0], data[4], data[8], data[12]];
+    };
+    // Black, bright green, bright blue and bright red marks on white.
+    expect(paint([255, 255, 255], [[255, 255, 255], [0, 0, 0], [0, 255, 0], [0, 0, 255]])).toEqual([255, 0, 0, 0]);
+    expect(paint([255, 255, 255], [[255, 255, 255], [255, 0, 0], [0, 230, 118], [41, 121, 255]])).toEqual([255, 0, 0, 0]);
+    // White and green marks on a red background of similar brightness to the green.
+    expect(paint([200, 0, 0], [[200, 0, 0], [255, 255, 255], [0, 200, 0], [0, 0, 0]])).toEqual([255, 0, 0, 0]);
   });
 
   it("measures how much of a picture is coloured", () => {

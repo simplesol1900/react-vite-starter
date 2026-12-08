@@ -2,12 +2,12 @@
 // becomes dark-on-light before OCR. Tesseract drops coloured, pale or tiny text
 // when it only sees the original picture.
 
-export type VariantKind = "minChannel" | "invertedMaxChannel" | "saturation";
+export type VariantKind = "minChannel" | "invertedMaxChannel";
 
 const TARGET_LONG_SIDE = 2200;
 const MAX_UPSCALE = 3;
 const MAX_PIXELS = 12_000_000;
-// Below this share of clearly coloured pixels the saturation pass adds nothing.
+// Below this share of clearly coloured pixels the colour-difference pass adds nothing.
 const MIN_COLOURED_SHARE = 0.0005;
 const COLOURED_THRESHOLD = 60;
 
@@ -37,7 +37,6 @@ export function colouredShare(rgba: Uint8ClampedArray): number {
  * Rewrites RGBA pixels in place as a high-contrast greyscale picture:
  * - minChannel: any coloured or dark text on a light background turns dark.
  * - invertedMaxChannel: any coloured or light text on a dark background turns dark.
- * - saturation: coloured text on any grey background turns dark.
  */
 export function applyVariant(rgba: Uint8ClampedArray, kind: VariantKind): void {
   const total = rgba.length / 4;
@@ -50,7 +49,7 @@ export function applyVariant(rgba: Uint8ClampedArray, kind: VariantKind): void {
     const b = rgba[i + 2];
     const min = Math.min(r, g, b);
     const max = Math.max(r, g, b);
-    const value = kind === "minChannel" ? min : kind === "invertedMaxChannel" ? 255 - max : 255 - (max - min);
+    const value = kind === "minChannel" ? min : 255 - max;
     grey[p] = value;
     histogram[value]++;
   }
@@ -202,6 +201,85 @@ export function applyLocalContrast(rgba: Uint8ClampedArray, width: number, heigh
   }
 }
 
+// Colour differences below this are compression noise, not text.
+const COLOUR_NOISE = 10;
+const MIN_FULL_DIFFERENCE = 40;
+
+/**
+ * Rewrites RGBA pixels in place by how far each pixel's colour is from the
+ * background colour around it, using all three colour channels rather than
+ * brightness. Bright green, blue, red or white text on any background, even one
+ * of equal brightness, turns as dark as black text on white.
+ */
+export function applyColourDistance(rgba: Uint8ClampedArray, width: number, height: number): void {
+  const total = width * height;
+  const cell = Math.max(8, Math.round(Math.max(width, height) / 100));
+  const gridWidth = Math.ceil(width / cell);
+  const gridHeight = Math.ceil(height / cell);
+  const background = new Uint8Array(gridWidth * gridHeight * 3);
+  const counts = new Uint32Array(512);
+  const sums = new Float64Array(512 * 3);
+
+  // The background of each cell is its most common colour.
+  for (let gy = 0; gy < gridHeight; gy++) {
+    for (let gx = 0; gx < gridWidth; gx++) {
+      counts.fill(0);
+      sums.fill(0);
+      const yEnd = Math.min(height, (gy + 1) * cell);
+      const xEnd = Math.min(width, (gx + 1) * cell);
+      for (let y = gy * cell; y < yEnd; y++) {
+        for (let x = gx * cell; x < xEnd; x++) {
+          const i = (y * width + x) * 4;
+          const bin = ((rgba[i] >> 5) << 6) | ((rgba[i + 1] >> 5) << 3) | (rgba[i + 2] >> 5);
+          counts[bin]++;
+          sums[bin * 3] += rgba[i];
+          sums[bin * 3 + 1] += rgba[i + 1];
+          sums[bin * 3 + 2] += rgba[i + 2];
+        }
+      }
+      let best = 0;
+      for (let bin = 1; bin < 512; bin++) if (counts[bin] > counts[best]) best = bin;
+      const index = (gy * gridWidth + gx) * 3;
+      for (let c = 0; c < 3; c++) background[index + c] = Math.round(sums[best * 3 + c] / Math.max(1, counts[best]));
+    }
+  }
+
+  const distance = new Uint8Array(total);
+  const histogram = new Uint32Array(256);
+  for (let y = 0; y < height; y++) {
+    const row = Math.floor(y / cell) * gridWidth;
+    for (let x = 0; x < width; x++) {
+      const index = (row + Math.floor(x / cell)) * 3;
+      const i = (y * width + x) * 4;
+      const value = Math.max(
+        Math.abs(rgba[i] - background[index]),
+        Math.abs(rgba[i + 1] - background[index + 1]),
+        Math.abs(rgba[i + 2] - background[index + 2]),
+      );
+      distance[y * width + x] = value;
+      histogram[value]++;
+    }
+  }
+
+  // Half the strongest difference in the picture already counts as solid text.
+  let strongest = 255;
+  for (let sum = 0; strongest > 0; strongest--) {
+    sum += histogram[strongest];
+    if (sum > total * 0.01) break;
+  }
+  const full = Math.max(MIN_FULL_DIFFERENCE, strongest / 2);
+
+  for (let p = 0; p < total; p++) {
+    const strength = Math.max(0, Math.min(1, (distance[p] - COLOUR_NOISE) / (full - COLOUR_NOISE)));
+    const value = Math.round(255 * (1 - strength));
+    const i = p * 4;
+    rgba[i] = value;
+    rgba[i + 1] = value;
+    rgba[i + 2] = value;
+    rgba[i + 3] = 255;
+  }
+}
+
 /** The original picture (enlarged if small) followed by its colour-flattened versions. */
 export async function buildOcrImages(file: Blob): Promise<HTMLCanvasElement[]> {
   const bitmap = await createImageBitmap(file);
@@ -227,7 +305,6 @@ export async function buildOcrImages(file: Blob): Promise<HTMLCanvasElement[]> {
 
   const source = baseContext.getImageData(0, 0, width, height);
   const kinds: VariantKind[] = ["minChannel", "invertedMaxChannel"];
-  if (colouredShare(source.data) >= MIN_COLOURED_SHARE) kinds.push("saturation");
 
   const canvases = [base];
   for (const kind of kinds) {
@@ -235,6 +312,14 @@ export async function buildOcrImages(file: Blob): Promise<HTMLCanvasElement[]> {
     applyVariant(pixels.data, kind);
     const canvas = makeCanvas();
     canvas.getContext("2d")?.putImageData(pixels, 0, 0);
+    canvases.push(canvas);
+  }
+
+  if (colouredShare(source.data) >= MIN_COLOURED_SHARE) {
+    const coloured = new ImageData(new Uint8ClampedArray(source.data), width, height);
+    applyColourDistance(coloured.data, width, height);
+    const canvas = makeCanvas();
+    canvas.getContext("2d")?.putImageData(coloured, 0, 0);
     canvases.push(canvas);
   }
 
